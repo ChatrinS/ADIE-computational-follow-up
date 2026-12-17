@@ -1,0 +1,13 @@
+# questionnaire data: not yet approved for sharing
+data/data_AD.sav
+*.sav
+
+# outputs that the code regenerates
+tests/output/
+figures/
+*.html
+.Rhistory
+.RData
+.Rproj.user/
+*_cache/
+*_files/

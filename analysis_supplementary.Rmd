@@ -1,0 +1,770 @@
+---
+title: "Interoceptive training for anxiety in autistic adults: supplementary analyses (Appendix B)"
+output:
+  html_document:
+    toc: true
+    toc_float: true
+    code_folding: show
+---
+
+Sections follow Appendix B (Supplementary Results). Data preparation is the same as in `analysis_main.Rmd`.
+
+```{r setup, message = FALSE}
+knitr::opts_chunk$set(message = FALSE, warning = FALSE)
+
+source("R/functions.R")
+
+set.seed(1)
+
+N_BOOT <- 5000
+```
+
+# Data
+
+```{r data}
+# Randomised participants
+df_AD <- load_questionnaires()
+
+# Model 11 posterior means, intervention group (n = 54)
+p11 <- load_params(MODELS[["M11"]])
+
+# Trial-wise data and model beliefs
+trials <- read_csv(file.path(OUTPUTS, MODELS[["M11"]], "trials.csv"),
+                   show_col_types = FALSE)
+
+# Mean heart rate and SD over training
+hr <- trials %>%
+  group_by(Participant) %>%
+  summarise(HR   = mean(heartRate, na.rm = TRUE),
+            HRSD = mean(heartRateSD, na.rm = TRUE))
+
+# Merged, sex sum-coded, mean-centred
+m <- prep(p11, hr, df_AD)
+```
+
+# 1 Anxiety
+
+## 1.1, 1.4, 1.5 Trait, state and generalised anxiety across groups (Tables B1, B2, B8-B11)
+
+Follow-ups as outcomes, baseline as covariate.
+
+```{r Anxiety across groups}
+group_models <- function(bl, cols) {
+  g <- df_AD %>%
+    mutate(G    = ifelse(Group == 0, -1, 1),
+           Sx   = ifelse(Sex == 0, -1, 1),
+           AgeC = cen(Age),
+           BLc  = cen(.data[[bl]]))
+
+  long <- g %>%
+    dplyr::select(Participant, G, Sx, AgeC, BLc, all_of(cols)) %>%
+    pivot_longer(all_of(cols), names_to = "Time", values_to = "y") %>%
+    mutate(Time = factor(Time, levels = cols,
+                         labels = c("Baseline", "One week", "Three months", "One year")))
+
+  post <- droplevels(long %>% filter(Time != "Baseline"))
+
+  f <- lmer(y ~ G * Time + BLc + AgeC + Sx + (1 | Participant), data = post)
+
+  sd_bl <- sd(g[[bl]], na.rm = TRUE)
+
+  # Model fit summary
+  r2 <- performance::r2(f)
+  fit_info <- c(obs          = nobs(f),
+                participants = as.numeric(ngrps(f)),
+                sigma2       = sigma(f)^2,
+                tau00        = as.data.frame(VarCorr(f))$vcov[1],
+                R2m          = as.numeric(r2$R2_marginal),
+                R2c          = as.numeric(r2$R2_conditional),
+                shapiro_p    = shapiro.test(residuals(f))$p.value,
+                sd_baseline  = sd_bl)
+
+  # Training minus control at each follow-up
+  e2 <- emmeans(f, ~ G | Time, weights = "prop", lmer.df = "kenward-roger")
+
+  between <- as.data.frame(confint(contrast(e2, method = "revpairwise", by = "Time", adjust = "none")))
+  between$t <- as.data.frame(contrast(e2, method = "revpairwise", by = "Time"))$t.ratio
+  between$p <- as.data.frame(contrast(e2, method = "revpairwise", by = "Time"))$p.value
+  # d: absolute difference in baseline SD units
+  between$d <- abs(between$estimate) / sd_bl
+
+  # Change between consecutive follow-ups within each group
+  e1 <- emmeans(f, ~ Time | G, weights = "prop", lmer.df = "kenward-roger")
+
+  within <- as.data.frame(confint(contrast(e1, method = "consec", by = "G", adjust = "none")))
+  within$p_fdr <- as.data.frame(contrast(e1, method = "consec", by = "G", adjust = "fdr"))$p.value
+  within$d <- abs(within$estimate) / sd_bl
+
+  list(fit          = f,
+       fit_info     = fit_info,
+       coefficients = kr(f),
+       emmeans      = as.data.frame(e2),
+       between      = between,
+       within       = within,
+       interaction  = anova(f, ddf = "Kenward-Roger")["G:Time", ])
+}
+
+trait <- group_models("BL_STAI_T", c("BL_STAI_T", "F_STAI_T", "STAI_T_3mf", "STAI_T_FY"))
+state <- group_models("BL_STAI_S", c("BL_STAI_S", "F_STAI_S", "STAI_S_3mf", "STAI_S_FY"))
+gad   <- group_models("BL_GAD7",   c("BL_GAD7", "F_GAD7", "GAD7_3mf", "GAD7_FY"))
+
+for (x in list(trait = trait, state = state, gad = gad)) {
+  print(round(x$fit_info, 3))
+  print(round(x$coefficients, 3))
+  print(x$emmeans, digits = 3)
+  print(x$between, digits = 3)
+  print(x$within, digits = 3)
+  print(x$interaction)
+}
+```
+
+## 1.2, 1.3 Attrition (Tables B3-B7)
+
+```{r Attrition}
+att <- df_AD %>%
+  mutate(G  = ifelse(Group == 0, -1, 1),
+         Sx = ifelse(Sex == 0, -1, 1),
+         has1W = !is.na(F_STAI_T),
+         has3M = !is.na(STAI_T_3mf),
+         has1Y = !is.na(STAI_T_FY),
+         responder = as.numeric(dT <= -7.65))
+
+# Logistic regression of attrition; odds ratios and Tjur's R2
+att_fit <- function(f, d) {
+  g <- glm(f, family = binomial, data = d)
+  s <- summary(g)$coefficients
+
+  tjur <- mean(fitted(g)[g$y == 1]) - mean(fitted(g)[g$y == 0])
+
+  print(data.frame(OR = exp(s[, 1]),
+                   SE = exp(s[, 1]) * s[, 2],
+                   z  = s[, 3],
+                   p  = s[, 4]),
+        digits = 3)
+
+  c(n = nobs(g), attrited = sum(g$y), tjur_R2 = tjur)
+}
+
+# Trait anxiety at the preceding timepoint (Tables B3-B5)
+att_fit(I(!has1W) ~ BL_STAI_T + Age + Sx + G, att %>% filter(!is.na(BL_STAI_T)))
+att_fit(I(!has3M) ~ F_STAI_T + Age + Sx + G, att %>% filter(has1W))
+att_fit(I(!has1Y) ~ STAI_T_3mf + Age + Sx + G, att %>% filter(has3M))
+
+# Responder status at one week (Tables B6, B7)
+att_fit(I(!has3M) ~ responder + Age + Sx + G, att %>% filter(has1W))
+att_fit(I(!has1Y) ~ responder + Age + Sx + G, att %>% filter(has1W))
+```
+
+## 1.6 One-year completers and sensitivity to missing data (Table B12)
+
+```{r Completers and missing data}
+comp_vars <- c("Age", "BL_AQ", "BL_STAI_T", "BL_STAI_S", "BL_GAD7", "BL_TAS_DIF",
+               "BL_PHQ9", "F_STAI_T", "STAI_T_3mf", "dT")
+
+lapply(comp_vars, function(v) {
+  d <- att[!is.na(att[[v]]), ]
+  a <- d[[v]][d$has1Y]
+  b <- d[[v]][!d$has1Y]
+
+  # Welch t test, completers against non-completers
+  tt <- t.test(a, b)
+
+  # Completion x group
+  ia <- summary(lm(d[[v]] ~ has1Y * G, data = d))$coefficients
+
+  data.frame(variable        = v,
+             n_completers    = length(a),
+             mean_completers = mean(a),
+             sd_completers   = sd(a),
+             n_non           = length(b),
+             mean_non        = mean(b),
+             sd_non          = sd(b),
+             t               = unname(tt$statistic),
+             df              = unname(tt$parameter),
+             p               = tt$p.value,
+             p_completion_by_group = ia["has1YTRUE:G", 4])
+}) %>%
+  bind_rows()
+
+chisq.test(table(att$has1Y, att$Sex))
+chisq.test(table(att$has1Y, att$Group))
+
+table(completed_1Y = att$has1Y, group = att$Group)
+```
+
+Tipping point: shift (STAI-T points) added to the training group's missing one-year scores, relative to MAR predictions, until the one-year difference is zero.
+
+```{r Tipping point}
+e1y <- trait$between %>% filter(Time == "One year")
+
+# Proportion of the training group missing at one year
+n_tr <- sum(att$Group == 1 & !is.na(att$BL_STAI_T))
+miss_tr <- 1 - sum(att$Group == 1 & att$has1Y) / n_tr
+
+data.frame(D  = e1y$estimate,
+           SE = e1y$SE,
+           df = e1y$df,
+           prop_missing_training = miss_tr,
+           delta_to_zero = abs(e1y$estimate) / miss_tr)
+```
+
+# 2 Computational modelling
+
+## 2.1 Model comparison (Table B13) and 2.2 identifiability
+
+```{r bms}
+cat(readLines("results/model_comparison.txt"), sep = "\n")
+
+cat(readLines("results/identifiability/IP1_IP2_pS_etaLower/model_comparison.txt"), sep = "\n")
+```
+
+## 2.3 Prior predictive checks (Tables B14-B16)
+
+```{r Prior predictive check}
+# Table B14 (code/run_prior_predictive.m)
+sw <- read_csv("results/prior_predictive/sweep_M11.csv", show_col_types = FALSE)
+
+sw %>%
+  filter(z %in% c(-2, 0, 2)) %>%
+  dplyr::select(param, z, mean_value, mean_expAcc, mean_accFirst, mean_accLast,
+                mean_pSync, mean_ip1End)
+
+# Table B15
+read_csv("results/prior_predictive/joint_outside_pi.csv", show_col_types = FALSE)
+```
+
+Posterior means relative to the priors (Table B16). Priors are on the logit scale with variance 0.5 (Supplementary Table A3).
+
+```{r Posterior vs prior}
+logit <- function(p) log(p / (1 - p))
+
+priors <- c(IP1 = .75, IP2 = .625, pS = .5, etaLower = .5)
+
+lapply(names(priors), function(k) {
+  x <- p11[[k]]
+
+  # Shift in prior SDs
+  z <- (logit(x) - logit(priors[[k]])) / sqrt(0.5)
+
+  data.frame(parameter       = k,
+             prior_mean      = priors[[k]],
+             median          = median(x),
+             median_shift_SD = median(z),
+             n_above_1SD     = sum(abs(z) > 1),
+             n_above_2SD     = sum(abs(z) > 2))
+}) %>%
+  bind_rows()
+```
+
+## 2.4 Parameter estimates, recovery and face validity (Tables B17, B18)
+
+Figure B1 is made in `analysis_main.Rmd`.
+
+```{r Parameter estimates}
+# Table B17
+p11 %>%
+  transmute(IP1, pS, IP2_unrectified = IP2_prec, IP2 = IP2r, dIP2, etaLower) %>%
+  pivot_longer(everything()) %>%
+  group_by(name) %>%
+  summarise(mean = mean(value),
+            sd   = sd(value),
+            min  = min(value),
+            max  = max(value))
+```
+
+```{r Recovery}
+# Table B18 and the Model 9 check: generative against recovered parameters
+recovery <- function(model, gen) {
+  rec <- read_csv(file.path("results/identifiability", model, "second_order/params.csv"),
+                  show_col_types = FALSE)
+  g <- gen[match(rec$Participant, gen$Participant), ]
+
+  q <- list(IP1                 = cbind(rect(g$IP1_prec), rect(rec$IP1_prec)),
+            pS                  = cbind(g$pS, rec$pS),
+            `IP2 (unrectified)` = cbind(g$IP2_prec, rec$IP2_prec),
+            `IP2 (rectified)`   = cbind(rect(g$IP2_prec), rect(rec$IP2_prec)),
+            `dIP2 (rectified)`  = cbind(g$dIP2, rect(rec$IP2_end) - rect(rec$IP2_prec)))
+  if ("etaLower" %in% names(rec)) q$etaLower <- cbind(g$etaLower, rec$etaLower)
+
+  lapply(names(q), function(k) {
+    x <- q[[k]][, 1]
+    y <- q[[k]][, 2]
+    ct <- cor.test(x, y)
+
+    data.frame(quantity      = k,
+               n             = length(x),
+               gen_min       = min(x),
+               gen_max       = max(x),
+               r             = unname(ct$estimate),
+               p             = ct$p.value,
+               bias          = mean(y - x),
+               rmse          = sqrt(mean((y - x)^2)),
+               sd_generative = sd(x))
+  }) %>%
+    bind_rows()
+}
+
+recovery(MODELS[["M11"]], p11)
+recovery(MODELS[["M9"]], load_params(MODELS[["M9"]]))
+```
+
+```{r Face validity}
+# Behaviour per participant; pc = model probability of the correct response
+beh <- trials %>%
+  mutate(pc = ifelse(inSync == 1, Qsync, 1 - Qsync)) %>%
+  group_by(Participant) %>%
+  summarise(accuracy = mean(inSync == response),
+            bias     = mean(response),
+            hits     = mean(inSync == 1 & response == 1),
+            cr       = mean(inSync == 0 & response == 0),
+            fa       = mean(inSync == 0 & response == 1),
+            miss     = mean(inSync == 1 & response == 0),
+            pred_acc = mean(pc),
+            ppc      = mean(pResp > .5))
+
+fv <- p11 %>% inner_join(beh, by = "Participant")
+
+c(mean_pct     = 100 * mean(fv$ppc),
+  min          = 100 * min(fv$ppc),
+  max          = 100 * max(fv$ppc),
+  accuracy_pct = 100 * mean(fv$accuracy),
+  r_predicted_observed = cor(fv$pred_acc, fv$accuracy),
+  r_IP1_pS     = cor(p11$IP1, p11$pS))
+```
+
+## 2.5 Confidence ratings (Table B19)
+
+```{r Confidence ratings}
+# Confidence ratings, trial-wise
+cdf <- trials %>%
+  inner_join(load_confidence()[, c("Participant", "trial", "confidence")],
+             by = c("Participant", "trial")) %>%
+  inner_join(df_AD[, c("Participant", "Age", "Sex")], by = "Participant") %>%
+  mutate(Sex = ifelse(Sex == 0, -1, 1)) %>%
+  filter(!is.na(confidence), !is.na(pResp), !is.na(heartRate), !is.na(heartRateSD)) %>%
+  mutate(Age         = cen(Age),
+         Trial       = cen(trial),
+         heartRate   = cen(heartRate),
+         heartRateSD = cen(heartRateSD))
+
+# Mixed model of confidence, with standardised coefficients (beta)
+cfit <- function(rhs, d = cdf) {
+  mm <- lmer(as.formula(paste("confidence ~", rhs)), data = d)
+  k  <- kr(mm)
+  mf <- model.frame(mm)
+
+  k$beta <- sapply(rownames(k), function(t) {
+    if (t %in% names(mf) && is.numeric(mf[[t]])) k[t, "B"] * sd(mf[[t]]) / sd(mf$confidence) else NA
+  })
+
+  cat("n =", nobs(mm), "| participants =", n_distinct(d$Participant),
+      "| singular:", isSingular(mm), "\n")
+  round(k, 4)
+}
+
+cv9 <- "Trial + heartRate + heartRateSD + Age + Sex"
+
+# Table B19
+cfit(paste("pResp +", cv9, "+ (1 + pResp | Participant)"))
+```
+
+## 2.6 Posterior predictive accuracy
+
+Benchmark models: % of responses each model predicts (higher probability on the response given).
+
+```{r Benchmark}
+xlogx <- function(q) ifelse(q > 0, q * log(q), 0)
+
+# Hits, mean P(response) and log-likelihood for trials that share one predicted P('in sync') = q
+cell <- function(r) {
+  q <- mean(r)
+  n <- length(r)
+
+  c(hit = n * max(q, 1 - q),
+    p   = n * (q^2 + (1 - q)^2),
+    ll  = n * (xlogx(q) + xlogx(1 - q)))
+}
+
+bench <- trials %>%
+  group_by(Participant) %>%
+  group_modify(function(g, key) {
+    n <- nrow(g)
+    r <- g$response
+    s <- g$inSync
+
+    # Bias only: p('in sync') = b
+    bias <- cell(r)
+
+    # Stimulus + bias: q_s per stimulus class
+    sdt <- rowSums(sapply(split(r, s), cell))
+
+    # Stimulus + bias, leave one session out
+    cv_hit <- NA_real_
+    if (length(unique(g$day)) > 1) {
+      cv_hit <- sum(sapply(unique(g$day), function(d) {
+        te  <- g[g$day == d, ]
+        trn <- g[g$day != d, ]
+
+        sum(sapply(0:1, function(v) {
+          q <- if (any(trn$inSync == v)) mean(trn$response[trn$inSync == v]) else 0.5
+          sum(te$response[te$inSync == v] == as.numeric(q >= 0.5))
+        }))
+      })) / n
+    }
+
+    data.frame(n               = n,
+               model11_acc     = mean(g$pResp > 0.5),
+               model11_p       = mean(g$pResp),
+               model11_ll      = mean(log(pmax(g$pResp, 1e-6))),
+               bias_acc        = bias[["hit"]] / n,
+               bias_p          = bias[["p"]] / n,
+               bias_ll         = bias[["ll"]] / n,
+               stimbias_acc    = sdt[["hit"]] / n,
+               stimbias_p      = sdt[["p"]] / n,
+               stimbias_ll     = sdt[["ll"]] / n,
+               stimbias_cv_acc = cv_hit)
+  }) %>%
+  ungroup()
+
+# Model 9 and Model 3 from their fitted parameters
+other <- function(k) {
+  p <- load_params(MODELS[[k]])
+  c(acc = mean(p$ppc_acc), p = mean(p$ppc_p))
+}
+
+data.frame(model = c("Model 11", "Model 9", "Model 3", "Bias only", "Stimulus + bias",
+                     "Stimulus + bias, leave-one-session-out"),
+           accuracy = c(mean(bench$model11_acc),
+                        other("M9")[["acc"]],
+                        other("M3")[["acc"]],
+                        mean(bench$bias_acc),
+                        mean(bench$stimbias_acc),
+                        mean(bench$stimbias_cv_acc, na.rm = TRUE)),
+           model11_better = c(NA, NA, NA,
+                              sum(bench$model11_acc > bench$bias_acc + 1e-9),
+                              sum(bench$model11_acc > bench$stimbias_acc + 1e-9),
+                              sum(bench$model11_acc > bench$stimbias_cv_acc + 1e-9, na.rm = TRUE)),
+           model11_worse = c(NA, NA, NA,
+                             sum(bench$model11_acc < bench$bias_acc - 1e-9),
+                             sum(bench$model11_acc < bench$stimbias_acc - 1e-9),
+                             sum(bench$model11_acc < bench$stimbias_cv_acc - 1e-9, na.rm = TRUE)))
+
+# Mean probability and log-probability of observed responses
+colMeans(bench[, c("model11_p", "stimbias_p", "model11_ll", "stimbias_ll")])
+
+t.test(bench$model11_ll, bench$stimbias_ll, paired = TRUE)
+```
+
+# 3 Explaining anxiety reduction
+
+## 3.1 Computational phenotypes and anxiety outcomes (Tables B20-B22)
+
+```{r Using computational phenotypes}
+cov <- "Age + Sex + BL_STAI_T + HR + HRSD"
+
+# Trait anxiety: main effects (Table B20)
+mT <- report(lm(as.formula(paste("dT ~", cov, "+ IP1 + pS")), m), "Trait: IP1 + pS")
+partial_f2(mT, "IP1")
+
+# Trait anxiety: IP1 x change in DIF (Table B21)
+mi <- m %>% filter(!is.na(dT), !is.na(dDIF))
+fI <- as.formula(paste("dT ~", cov, "+ IP1 + pS + dDIFc + IP1:dDIFc"))
+
+m1 <- report(lm(fI, mi), "Trait: IP1 x change in DIF")
+
+nested(lm(as.formula(paste("dT ~", cov, "+ IP1 + pS")), mi), m1)
+partial_f2(m1, "IP1:dDIFc")
+sd(m$dDIF, na.rm = TRUE)
+
+# Simple slopes of IP1 (Table B22); pairwise comparisons are in analysis_main.Rmd
+simple_slopes(fI, mi, "IP1", "dDIFc", sd(m$dDIF, na.rm = TRUE))
+
+# Adding autistic traits
+qa <- mi %>% filter(!is.na(BL_AQ))
+mQ <- report(lm(update(fI, . ~ . + AQc + IP1:AQc), qa), "Trait: + AQ and IP1 x AQ")
+nested(lm(fI, qa), mQ)
+
+# State anxiety
+report(lm(dS ~ Age + Sex + BL_STAI_S + HR + HRSD + IP1 + pS, m), "State: IP1 + pS")
+
+si <- m %>% filter(!is.na(dS), !is.na(dDIF))
+sI <- report(lm(dS ~ Age + Sex + BL_STAI_S + HR + HRSD + IP1 + pS + dDIFc + IP1:dDIFc, si),
+             "State: IP1 x change in DIF")
+nested(lm(dS ~ Age + Sex + BL_STAI_S + HR + HRSD + IP1 + pS, si), sI)
+```
+
+## 3.2 Interaction across computational models (Table B23)
+
+```{r Check interaction in other computational models}
+rob_row <- function(label, p) {
+  mm <- prep(p, hr, df_AD)
+
+  # Models without a prior bias have no pS
+  rhs <- if (any(!is.na(mm$pS))) "IP1 + pS" else "IP1"
+
+  z <- mm %>% filter(!is.na(dT), !is.na(dDIF))
+
+  b  <- lm(as.formula(paste("dT ~", cov, "+", rhs, "+ dDIFc + IP1:dDIFc")), z)
+  sb <- summary(b)$coefficients
+
+  data.frame(source     = label,
+             r_with_M11 = cor(p$IP1[match(p11$Participant, p$Participant)], p11$IP1),
+             B          = sb["IP1:dDIFc", 1],
+             SE         = sb["IP1:dDIFc", 2],
+             t          = sb["IP1:dDIFc", 3],
+             p          = sb["IP1:dDIFc", 4],
+             R2         = summary(b)$r.squared,
+             n          = nobs(b),
+             shapiro_p  = shapiro.test(residuals(b))$p.value)
+}
+
+bind_rows(lapply(paste0("M", 6:12), function(k) rob_row(k, load_params(MODELS[[k]]))))
+```
+
+## 3.3 Influence and resampling (Table B24)
+
+```{r Influence}
+# Leave one participant out
+loo <- t(sapply(seq_len(nrow(mi)), function(i) {
+  summary(lm(fI, mi[-i, ]))$coefficients["IP1:dDIFc", c(1, 4)]
+}))
+
+# Bootstrap over participants
+boot <- replicate(N_BOOT, coef(lm(fI, mi[sample(nrow(mi), replace = TRUE), ]))["IP1:dDIFc"])
+
+# Without inverse responders at baseline
+inv <- m$Participant[!is.na(m$BL_d_prime) & m$BL_d_prime < -0.75]
+mn  <- prep(p11 %>% filter(!Participant %in% inv), hr, df_AD) %>%
+  filter(!is.na(dT), !is.na(dDIF))
+
+c(loo_B_min     = min(loo[, 1]),
+  loo_B_max     = max(loo[, 1]),
+  loo_largest_p = max(loo[, 2]),
+  loo_n_sig     = sum(loo[, 2] < .05),
+  n             = nrow(loo),
+  boot_lo       = unname(quantile(boot, .025)),
+  boot_hi       = unname(quantile(boot, .975)),
+  loo_R2_interaction = loo_r2(fI, mi, "dT"),
+  loo_R2_no_DIF      = loo_r2(as.formula(paste("dT ~", cov, "+ IP1 + pS")), mi, "dT"),
+  n_inverse          = length(inv),
+  n_inverse_in_model = sum(mi$Participant %in% inv),
+  n_without_inverse  = nrow(mn))
+
+report(lm(fI, mn), "Without inverse responders: IP1 x change in DIF")
+```
+
+## 3.4 Computational and conventional measures in the same participants (Table B25)
+
+```{r Compare computational and conventional predictors}
+s  <- m %>% filter(!is.na(dT), !is.na(dDIF), !is.na(dd))
+c2 <- "dT ~ Age + Sex + BL_STAI_T + HR + HRSD + dDIFc"
+
+# Like-for-like: each sensitivity measure with its change in DIF interaction (no pS),
+# plus one combined model holding both
+FS <- list(covariates    = c2,
+           computational = paste(c2, "+ IP1 + IP1:dDIFc"),
+           conventional  = paste(c2, "+ ddc + ddc:dDIFc"),
+           combined      = paste(c2, "+ ddc + ddc:dDIFc + IP1 + IP1:dDIFc"))
+
+fit <- lapply(FS, function(f) lm(as.formula(f), s))
+
+lapply(names(fit), function(k) {
+  r  <- fit[[k]]
+  sc <- summary(r)$coefficients
+
+  # B, SE and p for an interaction term, whichever order R gave it
+  g <- function(t) {
+    t <- intersect(c(t, paste(rev(strsplit(t, ":")[[1]]), collapse = ":")), rownames(sc))
+    if (length(t)) sc[t[1], c(1, 2, 4)] else c(NA, NA, NA)
+  }
+
+  data.frame(model      = k,
+             n          = nobs(r),
+             R2         = summary(r)$r.squared,
+             adjR2      = summary(r)$adj.r.squared,
+             loo_R2     = loo_r2(as.formula(FS[[k]]), s, "dT"),
+             AIC        = AIC(r),
+             IP1xDIF_B  = g("IP1:dDIFc")[1],
+             IP1xDIF_SE = g("IP1:dDIFc")[2],
+             IP1xDIF_p  = g("IP1:dDIFc")[3],
+             dxDIF_B    = g("dDIFc:ddc")[1],
+             dxDIF_SE   = g("dDIFc:ddc")[2],
+             dxDIF_p    = g("dDIFc:ddc")[3],
+             shapiro_p  = shapiro.test(residuals(r))$p.value)
+}) %>%
+  bind_rows()
+
+bind_rows(computational_vs_covariates = nested(fit$covariates, fit$computational),
+          conventional_vs_covariates  = nested(fit$covariates, fit$conventional),
+          add_IP1_to_conventional     = nested(fit$conventional, fit$combined),
+          add_d_to_computational      = nested(fit$computational, fit$combined),
+          .id = "comparison")
+
+cor(s$IP1, s$dd)
+```
+
+Conventional measures in their full sample (intervention group).
+
+```{r Conventional predictors full sample}
+cvd <- df_AD %>%
+  filter(Group == 1) %>%
+  left_join(hr, by = "Participant") %>%
+  mutate(Sex = ifelse(Sex == 0, -1, 1))
+
+# Mean-centre covariates and changes
+for (v in c("Age", "HR", "HRSD", "BL_STAI_T", "BL_STAI_S")) cvd[[v]] <- cen(cvd[[v]])
+for (v in c("dDIF", "dd", "ddabs", "dC", "dHCT")) cvd[[paste0(v, "c")]] <- cen(cvd[[v]])
+cvd$blDIF <- cen(cvd$BL_TAS_DIF)
+cvd$AQc   <- cen(cvd$BL_AQ)
+
+# dvar: centred change in signed ("ddc") or absolute ("ddabsc") d'
+conventional <- function(dvar) {
+  cv <- cvd
+  cv$dprime <- cv[[dvar]]
+
+  # Trait anxiety (absolute d': Tables B29, B30)
+  a  <- cv %>% filter(!is.na(dT), !is.na(dprime), !is.na(dCc), !is.na(dHCTc), !is.na(HR))
+  fT <- dT ~ Age + Sex + BL_STAI_T + dprime + dCc + dHCTc + HR + HRSD
+  report(lm(fT, a), "trait: main effects")
+
+  b  <- a %>% filter(!is.na(dDIF))
+  c1 <- report(lm(update(fT, . ~ . + dDIFc + dprime:dDIFc), b), "trait: d' x change in DIF")
+  print(nested(lm(fT, b), c1))
+  print(simple_slopes(update(fT, . ~ . + dDIFc + dprime:dDIFc), b, "dprime", "dDIFc",
+                      sd(cv$dDIF, na.rm = TRUE)))
+
+  # State anxiety (absolute d': Tables B31, B32)
+  s  <- cv %>% filter(!is.na(dS), !is.na(dprime), !is.na(dCc), !is.na(dHCTc), !is.na(HR))
+  fS <- dS ~ Age + Sex + BL_STAI_S + dprime + dCc + dHCTc + HR + HRSD
+  s0 <- report(lm(fS, s), "state: main effects")
+  print(c(f2_dprime    = partial_f2(s0, "dprime"),
+          f2_criterion = partial_f2(s0, "dCc")))
+
+  sb <- s %>% filter(!is.na(blDIF))
+  s1 <- report(lm(update(fS, . ~ . + blDIF), sb), "state: + baseline DIF")
+  print(nested(lm(fS, sb), s1))
+  print(partial_f2(s1, "blDIF"))
+
+  sq <- sb %>% filter(!is.na(AQc))
+  s2 <- report(lm(update(fS, . ~ . + blDIF + AQc), sq), "state: + baseline DIF + AQ")
+  print(nested(lm(update(fS, . ~ . + blDIF), sq), s2))
+
+  invisible(NULL)
+}
+
+conventional("ddc")
+```
+
+## 3.5 Specificity of the interaction (Table B26)
+
+```{r Specificity}
+# Coefficient of the first IP1 interaction term
+spec_fit <- function(name, f, d) {
+  mm <- lm(f, d)
+  s  <- summary(mm)$coefficients
+  k  <- grep("^IP1:", rownames(s), value = TRUE)[1]
+
+  data.frame(model = name,
+             term  = k,
+             n     = nobs(mm),
+             df    = mm$df.residual,
+             B     = s[k, 1],
+             SE    = s[k, 2],
+             t     = s[k, 3],
+             p     = s[k, 4],
+             R2    = summary(mm)$r.squared,
+             shapiro_p = shapiro.test(residuals(mm))$p.value)
+}
+
+d1 <- mi %>% filter(!is.na(dPHQ))
+d2 <- mi %>% filter(!is.na(dPANASn))
+d3 <- mi %>% filter(!is.na(dPHQ), !is.na(dPANASn))
+
+# Adding change in depression and negative affect
+spec <- list(spec_fit("Reported model", fI, mi),
+             spec_fit("PHQ-9 sample, no covariate", fI, d1),
+             spec_fit("+ change in PHQ-9", update(fI, . ~ . + dPHQc), d1),
+             spec_fit("PANAS sample, no covariate", fI, d2),
+             spec_fit("+ change in PANAS negative affect", update(fI, . ~ . + dPANASnc), d2),
+             spec_fit("+ change in both", update(fI, . ~ . + dPHQc + dPANASnc), d3),
+             spec_fit("+ both and their interactions with IP1",
+                      update(fI, . ~ . + dPHQc + dPANASnc + IP1:dPHQc + IP1:dPANASnc), d3))
+
+# Other TAS-20 subscales and the total as moderators
+for (v in c(DDF = "dDDFc", EOT = "dEOTc", `TAS-20 total` = "dTASc")) {
+  dv <- m %>% filter(!is.na(dT), !is.na(.data[[v]]))
+
+  spec[[length(spec) + 1]] <- spec_fit(
+    paste("Moderator:", names(which(c(DDF = "dDDFc", EOT = "dEOTc", `TAS-20 total` = "dTASc") == v))),
+    as.formula(paste("dT ~", cov, "+ IP1 + pS +", v, "+ IP1:", v)),
+    dv)
+}
+
+bind_rows(spec)
+
+# All three TAS-20 subscale interactions together
+d4 <- m %>% filter(!is.na(dT), !is.na(dDIF), !is.na(dDDF), !is.na(dEOT))
+
+report(lm(as.formula(paste("dT ~", cov,
+                           "+ IP1 + pS + dDIFc + dDDFc + dEOTc + IP1:dDIFc + IP1:dDDFc + IP1:dEOTc")),
+          d4),
+       "All three TAS-20 subscale interactions")
+```
+
+## 3.6 Moderation by baseline DIF (Table B27)
+
+```{r Moderation baseline DIF}
+lapply(c("IP1", "pS", "ddc"), function(v) {
+  z <- m %>% filter(!is.na(dT), !is.na(.data[[v]]), !is.na(blDIF))
+  f <- as.formula(paste("dT ~", cov, "+", v, "+ blDIF +", v, ":blDIF"))
+
+  full <- lm(f, z)
+  s <- summary(full)
+  k <- paste0(v, ":blDIF")
+
+  # Largest p when leaving one participant out
+  lp <- sapply(seq_len(nrow(z)), function(i) summary(lm(f, z[-i, ]))$coefficients[k, 4])
+
+  data.frame(measure       = v,
+             n             = nrow(z),
+             B             = s$coefficients[k, 1],
+             SE            = s$coefficients[k, 2],
+             p             = s$coefficients[k, 4],
+             R2            = s$r.squared,
+             loo_R2        = loo_r2(f, z, "dT"),
+             loo_largest_p = max(lp),
+             shapiro_p     = shapiro.test(residuals(full))$p.value)
+}) %>%
+  bind_rows()
+```
+
+## 3.7 Inverse-preference responding (Tables B28-B32)
+
+```{r Inverse preference}
+# Participants above, near and below chance on d', by group (Table B28)
+df_AD %>%
+  mutate(G = ifelse(Group == 1, "Intervention", "Control")) %>%
+  group_by(G) %>%
+  summarise(above_BL     = sum(BL_d_prime > .75, na.rm = TRUE),
+            above_1W     = sum(F_d_prime > .75, na.rm = TRUE),
+            near_BL      = sum(abs(BL_d_prime) < .25, na.rm = TRUE),
+            near_1W      = sum(abs(F_d_prime) < .25, na.rm = TRUE),
+            inverse_BL   = sum(BL_d_prime < -.75, na.rm = TRUE),
+            inverse_1W   = sum(F_d_prime < -.75, na.rm = TRUE),
+            above_abs_BL = sum(abs(BL_d_prime) > .75, na.rm = TRUE),
+            above_abs_1W = sum(abs(F_d_prime) > .75, na.rm = TRUE))
+
+# Change in absolute d' and IP1
+dp <- p11 %>%
+  inner_join(df_AD[, c("Participant", "Age", "Sex", "ddabs")], by = "Participant") %>%
+  mutate(Sex = ifelse(Sex == 0, -1, 1))
+
+report(lm(ddabs ~ IP1 + Age + Sex, dp), "Change in absolute d' ~ IP1")
+
+# Conventional models with absolute values of d'
+conventional("ddabsc")
+```
+
+```{r session}
+sessionInfo()
+```

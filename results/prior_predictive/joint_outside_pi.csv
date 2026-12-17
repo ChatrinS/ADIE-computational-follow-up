@@ -1,0 +1,13 @@
+model,acc,psync,dAcc
+IP2_no_learning,0,24,14
+IP2_etaA,0,30,13
+IP2_pS_no_learning,1,1,13
+IP2_pS_etaA,0,0,7
+IP2_pS_etaA_etaD,0,20,9
+IP1_IP2_no_learning,5,23,11
+IP1_IP2,0,26,5
+IP1_IP2_pS_no_learning,5,0,11
+IP1_IP2_pS,4,0,6
+IP1_IP2_pS_etaD,2,0,5
+IP1_IP2_pS_etaLower,0,0,4
+IP1_IP2_pS_IP1Change,16,4,20

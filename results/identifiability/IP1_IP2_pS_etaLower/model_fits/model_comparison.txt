@@ -1,0 +1,22 @@
+54 participants
+
+Model level
+ 1 IP2_no_learning            meanF  -122.34  E[r] 0.023  xp 0.000  pxp 0.000
+ 2 IP2_etaA                   meanF  -123.09  E[r] 0.020  xp 0.000  pxp 0.000
+ 3 IP2_pS_no_learning         meanF  -119.85  E[r] 0.025  xp 0.000  pxp 0.000
+ 4 IP2_pS_etaA                meanF  -120.44  E[r] 0.021  xp 0.000  pxp 0.000
+ 5 IP2_pS_etaA_etaD           meanF  -123.17  E[r] 0.028  xp 0.000  pxp 0.000
+ 6 IP1_IP2_no_learning        meanF  -122.12  E[r] 0.099  xp 0.000  pxp 0.000
+ 7 IP1_IP2                    meanF  -121.57  E[r] 0.054  xp 0.000  pxp 0.000
+ 8 IP1_IP2_pS_no_learning     meanF  -119.72  E[r] 0.047  xp 0.000  pxp 0.000
+ 9 IP1_IP2_pS                 meanF  -119.06  E[r] 0.055  xp 0.000  pxp 0.000
+10 IP1_IP2_pS_etaD            meanF  -120.83  E[r] 0.027  xp 0.000  pxp 0.000
+11 IP1_IP2_pS_etaLower        meanF  -117.85  E[r] 0.565  xp 1.000  pxp 1.000
+12 IP1_IP2_pS_IP1Change       meanF  -121.09  E[r] 0.034  xp 0.000  pxp 0.000
+BOR 3.37e-07
+
+Family level
+IP2 learning         present [2 4 5 7 9 10 11 12] P(present) 0.819  winner present xp 0.9991
+Prior-bias learning  present [5 10]               P(present) 0.047  winner absent  xp 1.0000
+Afferent precision   present [6 7 8 9 10 11 12]   P(present) 0.956  winner present xp 1.0000
+IP1 learning         present [11 12]              P(present) 0.783  winner present xp 0.9984

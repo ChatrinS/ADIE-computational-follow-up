@@ -1,0 +1,688 @@
+---
+title: "Interoceptive training for anxiety in autistic adults: one-year follow-up and computational analysis (main analyses)"
+output:
+  html_document:
+    toc: true
+    toc_float: true
+    code_folding: show
+---
+
+Analyses follow the order of the Results. Model outputs are made by `code/run_pipeline.m`. `data/data_AD.sav` is not public (see README).
+
+```{r setup, message = FALSE}
+knitr::opts_chunk$set(message = FALSE, warning = FALSE, fig.width = 9, fig.height = 3.5)
+
+source("R/functions.R")
+
+library(ggrain)
+library(GGally)
+library(effects)
+
+set.seed(1)
+
+FIG <- "figures"
+dir.create(FIG, showWarnings = FALSE)
+```
+
+# Data
+
+```{r data}
+# Randomised participants
+df_AD <- load_questionnaires()
+
+# Model 11 posterior means, intervention group (n = 54)
+p11 <- load_params(MODELS[["M11"]])
+
+# Trial-wise data and model beliefs
+trials <- read_csv(file.path(OUTPUTS, MODELS[["M11"]], "trials.csv"),
+                   show_col_types = FALSE)
+
+# Mean heart rate and SD over training
+hr <- trials %>%
+  group_by(Participant) %>%
+  summarise(HR   = mean(heartRate, na.rm = TRUE),
+            HRSD = mean(heartRateSD, na.rm = TRUE))
+
+# Merged, sex sum-coded, mean-centred
+m <- prep(p11, hr, df_AD)
+
+table(df_AD$Group)   # 0 = control, 1 = intervention
+c(participants = nrow(p11), trials = nrow(trials))
+
+# Participants by number of training sessions completed
+trials %>%
+  group_by(Participant) %>%
+  summarise(sessions = n_distinct(day)) %>%
+  count(completed = cut(sessions, c(0, 2, 5, 6), labels = c("one or two", "three to five", "all six")))
+```
+
+```{r Table 1}
+# Baseline demographics and self-report measures, overall and by group
+tab1 <- bind_rows(Overall = df_AD,
+                  Training = df_AD %>% filter(Group == 1),
+                  Control = df_AD %>% filter(Group == 0),
+                  .id = "Sample") %>%
+  mutate(Sample = factor(Sample, levels = c("Overall", "Training", "Control")))
+
+# Sex: 0 = male, 1 = female; gender: 0 = male, 1 = female, 2 = other
+tab1 %>%
+  group_by(Sample) %>%
+  summarise(N = n(),
+            age_min = min(Age), age_max = max(Age),
+            sex_M = sum(Sex == 0), sex_F = sum(Sex == 1),
+            gender_M = sum(GenderID == 0), gender_F = sum(GenderID == 1), gender_other = sum(GenderID == 2))
+
+tab1 %>%
+  pivot_longer(c(Age, BL_AQ, BL_GAD7, BL_STAI_T, BL_STAI_S, BL_TAS_total, BL_TAS_DDF, BL_TAS_DIF, BL_TAS_EOT),
+               names_to = "Measure", values_to = "score") %>%
+  mutate(Measure = factor(Measure, levels = unique(Measure))) %>%
+  group_by(Measure, Sample) %>%
+  summarise(mean_sd = sprintf("%.2f (%.2f)", mean(score, na.rm = TRUE), sd(score, na.rm = TRUE))) %>%
+  pivot_wider(names_from = Sample, values_from = mean_sd)
+```
+
+# Anxiety
+
+Outcome: follow-up scores (1 week, 3 months, 1 year). Covariates: baseline score, age, sex. Random intercepts for participants. Group sum-coded (control = -1, training = 1).
+
+```{r Anxiety-models}
+group_long <- function(bl, cols) {
+  df_AD %>%
+    mutate(G    = ifelse(Group == 0, -1, 1),
+           Sx   = ifelse(Sex == 0, -1, 1),
+           AgeC = cen(Age),
+           BLc  = cen(.data[[bl]])) %>%
+    dplyr::select(Participant, G, Sx, AgeC, BLc, all_of(cols)) %>%
+    pivot_longer(all_of(cols), names_to = "Time", values_to = "y") %>%
+    mutate(Time = factor(Time, levels = cols,
+                         labels = c("Baseline", "One week", "Three months", "One year")))
+}
+
+group_fit <- function(bl, cols) {
+  long <- group_long(bl, cols)
+
+  # Follow-ups as outcomes, baseline as covariate
+  fit <- lmer(y ~ G * Time + BLc + AgeC + Sx + (1 | Participant),
+              data = droplevels(long %>% filter(Time != "Baseline")))
+
+  sd_bl <- sd(df_AD[[bl]], na.rm = TRUE)
+
+  # Training minus control at each follow-up
+  e  <- emmeans(fit, ~ G | Time, weights = "prop", lmer.df = "kenward-roger")
+  ct <- contrast(e, method = "revpairwise", by = "Time", adjust = "none")
+
+  out <- cbind(as.data.frame(confint(ct))[, c("Time", "estimate", "SE", "df", "lower.CL", "upper.CL")],
+               t = as.data.frame(ct)$t.ratio,
+               p = as.data.frame(ct)$p.value)
+
+  # Absolute difference in baseline SD units
+  out$d <- abs(out$estimate) / sd_bl
+
+  list(fit = fit,
+       contrasts = out,
+       interaction = anova(fit, ddf = "Kenward-Roger")["G:Time", ])
+}
+
+trait <- group_fit("BL_STAI_T", c("BL_STAI_T", "F_STAI_T", "STAI_T_3mf", "STAI_T_FY"))
+state <- group_fit("BL_STAI_S", c("BL_STAI_S", "F_STAI_S", "STAI_S_3mf", "STAI_S_FY"))
+gad   <- group_fit("BL_GAD7",   c("BL_GAD7", "F_GAD7", "GAD7_3mf", "GAD7_FY"))
+
+trait$contrasts
+trait$interaction
+
+state$contrasts
+gad$contrasts
+```
+
+```{r Anxiety model assumptions}
+check_model_assumptions(trait$fit, "LME: trait anxiety")
+check_model_assumptions(state$fit, "LME: state anxiety")
+check_model_assumptions(gad$fit, "LME: GAD-7")
+```
+
+```{r Anxiety n at each time}
+# Participants with STAI-T at each timepoint, by group (training, control)
+df_AD %>%
+  group_by(Group) %>%
+  summarise(across(c(BL_STAI_T, F_STAI_T, STAI_T_3mf, STAI_T_FY), ~ sum(!is.na(.))))
+```
+
+```{r Attrition}
+att <- df_AD %>%
+  mutate(G  = ifelse(Group == 0, -1, 1),
+         Sx = ifelse(Sex == 0, -1, 1),
+         has1W = !is.na(F_STAI_T),
+         has3M = !is.na(STAI_T_3mf),
+         has1Y = !is.na(STAI_T_FY),
+         responder = as.numeric(dT <= -7.65))   # responder: 7.65-point reduction in STAI-T at one week
+
+# Logistic regression of attrition; odds ratios with delta-method SEs
+att_or <- function(f, d) {
+  g <- glm(f, family = binomial, data = d)
+  s <- summary(g)$coefficients
+
+  data.frame(term = rownames(s),
+             OR = exp(s[, 1]),
+             SE_OR = exp(s[, 1]) * s[, 2],
+             z = s[, 3],
+             p = s[, 4],
+             n = nobs(g),
+             attrited = sum(g$y),
+             row.names = NULL)
+}
+
+# Trait anxiety at the preceding timepoint
+att_or(I(!has1W) ~ BL_STAI_T + Age + Sx + G, att %>% filter(!is.na(BL_STAI_T)))
+att_or(I(!has3M) ~ F_STAI_T + Age + Sx + G, att %>% filter(has1W))
+att_or(I(!has1Y) ~ STAI_T_3mf + Age + Sx + G, att %>% filter(has3M))
+
+# Responder status at one week
+att_or(I(!has3M) ~ responder + Age + Sx + G, att %>% filter(has1W))
+att_or(I(!has1Y) ~ responder + Age + Sx + G, att %>% filter(has1W))
+```
+
+## Figure 3
+
+```{r figure-3, fig.width = 6, fig.height = 4}
+cols <- c("BL_STAI_T", "F_STAI_T", "STAI_T_3mf", "STAI_T_FY")
+labs <- c("Baseline", "One week", "Three months", "One year")
+long <- group_long("BL_STAI_T", cols)
+
+# Estimated marginal means at each follow-up
+emm <- as.data.frame(emmeans(trait$fit, ~ G | Time, weights = "prop", lmer.df = "kenward-roger")) %>%
+  mutate(Group = factor(ifelse(G == 1, "Training", "Control"), levels = c("Training", "Control")),
+         Time  = factor(as.character(Time), levels = labs))
+
+# Horizontal offset so the CIs do not overlap
+off <- c(Training = -0.03, Control = 0.03)
+emm$x <- as.numeric(emm$Time) + off[as.character(emm$Group)]
+
+# Observed baseline means (no EMM for baseline, since it is a covariate)
+obs_bl <- df_AD %>%
+  filter(!is.na(BL_STAI_T)) %>%
+  mutate(Group = factor(ifelse(Group == 1, "Training", "Control"), levels = c("Training", "Control"))) %>%
+  group_by(Group) %>%
+  summarise(n = n(),
+            mean = mean(BL_STAI_T),
+            sd = sd(BL_STAI_T),
+            .groups = "drop") %>%
+  mutate(lower.CL = mean - qt(.975, n - 1) * sd / sqrt(n),
+         upper.CL = mean + qt(.975, n - 1) * sd / sqrt(n),
+         x = 1 + off[as.character(Group)])
+
+pal <- c(Training = "#D50032", Control = "#929292")
+
+plot_df <- long %>%
+  filter(!is.na(y)) %>%
+  mutate(Group = factor(ifelse(G == 1, "Training", "Control"), levels = c("Training", "Control")))
+
+fig3 <- ggplot(plot_df, aes(Time, y, fill = Group)) +
+
+  # Raw scores
+  geom_rain(alpha = .5, cov = "Group",
+            violin.args = list(bw = 5, alpha = .5),
+            boxplot.args.pos = list(width = .1,
+                                    position = ggpp::position_dodgenudge(width = .1, x = rep(-.13, 8)))) +
+
+  # Model-estimated means and 95% CIs at follow-up
+  geom_line(data = emm, aes(x, emmean, group = Group, colour = Group),
+            linewidth = 1.2, alpha = .8, inherit.aes = FALSE) +
+  geom_errorbar(data = emm, aes(x, ymin = lower.CL, ymax = upper.CL, colour = Group),
+                width = 0, linewidth = .8, inherit.aes = FALSE) +
+  geom_point(data = emm, aes(x, emmean, fill = Group),
+             shape = 21, colour = "black", size = 2.6, inherit.aes = FALSE) +
+
+  # Observed means and 95% CIs at baseline
+  geom_errorbar(data = obs_bl, aes(x, ymin = lower.CL, ymax = upper.CL, colour = Group),
+                width = 0, linewidth = .8, inherit.aes = FALSE, show.legend = FALSE) +
+  geom_point(data = obs_bl, aes(x, mean, fill = Group),
+             shape = 21, colour = "black", size = 2.6, inherit.aes = FALSE, show.legend = FALSE) +
+
+  scale_fill_manual(values = pal) +
+  scale_colour_manual(values = pal, guide = "none") +
+  guides(fill = guide_legend(title = "Group", override.aes = list(alpha = .5))) +
+  scale_y_continuous(limits = c(20, 80), breaks = seq(20, 80, by = 10)) +
+  labs(x = "Time", y = "Trait Anxiety") +
+  theme_classic() +
+  theme(axis.text = element_text(size = 12),
+        axis.title = element_text(size = 12),
+        axis.title.y = element_text(margin = margin(r = 10)),
+        axis.title.x = element_text(margin = margin(t = 10)),
+        legend.text = element_text(size = 12),
+        legend.title = element_text(size = 12))
+
+fig3
+ggsave(file.path(FIG, "Figure3_STAI-T.png"), fig3, dpi = 300, width = 6, height = 4)
+```
+
+# Computational modelling
+
+## Model comparison and identifiability
+
+Random-effects BMS (`code/compare_models.m`). Family exceedance probabilities are Monte Carlo estimates and vary by about +/-.01 between runs.
+
+```{r Read in BMS}
+# Empirical data
+cat(readLines("results/model_comparison.txt"), sep = "\n")
+
+# Data simulated from Model 11
+cat(readLines("results/identifiability/IP1_IP2_pS_etaLower/model_comparison.txt"), sep = "\n")
+```
+
+## Prior and posterior predictive checks
+
+```{r Prior predictive}
+# Participants whose observed statistic lies outside the 95% prior predictive interval (code/run_prior_predictive.m)
+read_csv("results/prior_predictive/joint_outside_pi.csv", show_col_types = FALSE) %>%
+  filter(model == MODELS[["M11"]])
+
+# Model-free indices of training responses, and posterior predictive accuracy
+beh <- trials %>%
+  mutate(pc = ifelse(inSync == 1, Qsync, 1 - Qsync)) %>%
+  group_by(Participant) %>%
+  summarise(accuracy = mean(inSync == response),
+            bias = mean(response),
+            hits = mean(inSync == 1 & response == 1),
+            cr = mean(inSync == 0 & response == 0),
+            fa = mean(inSync == 0 & response == 1),
+            miss = mean(inSync == 1 & response == 0),
+            pred_acc = mean(pc),          # model-predicted accuracy
+            ppc = mean(pResp > .5))       # proportion of trials where the model favoured the response given
+
+fv <- p11 %>% inner_join(beh, by = "Participant")
+
+c(model_pct = 100 * mean(fv$ppc),
+  observed_pct = 100 * mean(fv$accuracy),
+  r_predicted_observed = cor(fv$pred_acc, fv$accuracy))
+```
+
+## Parameter recovery (Supplementary Table B18)
+
+Recovery: estimates from the real data vs estimates from data simulated with them (`code/identifiability.m`).
+
+```{r Parameter recovery}
+rec <- read_csv("results/identifiability/IP1_IP2_pS_etaLower/second_order/params.csv",
+                show_col_types = FALSE)
+g <- p11[match(rec$Participant, p11$Participant), ]
+
+# Generative (column 1) and re-estimated (column 2) values
+pairs_rec <- list(IP1 = cbind(rect(g$IP1_prec), rect(rec$IP1_prec)),
+                  IP2 = cbind(rect(g$IP2_prec), rect(rec$IP2_prec)),
+                  pS = cbind(g$pS, rec$pS),
+                  dIP2 = cbind(g$dIP2, rect(rec$IP2_end) - rect(rec$IP2_prec)),
+                  etaLower = cbind(g$etaLower, rec$etaLower),
+                  `IP2 (unrectified)` = cbind(g$IP2_prec, rec$IP2_prec))
+
+lapply(names(pairs_rec), function(k) {
+  x <- pairs_rec[[k]][, 1]
+  y <- pairs_rec[[k]][, 2]
+  ct <- cor.test(x, y)
+
+  data.frame(parameter = k,
+             gen_min = min(x),
+             gen_max = max(x),
+             r = unname(ct$estimate),
+             df = unname(ct$parameter),
+             p = ct$p.value,
+             bias = mean(y - x),
+             rmse = sqrt(mean((y - x)^2)))
+}) %>%
+  bind_rows()
+```
+
+## Face validity (Supplementary Figure B1)
+
+```{r figure-B1, fig.width = 8, fig.height = 6.5}
+par_lab <- c(IP1 = "IP[1]", IP2r = "IP[2]", pS = "pS", dIP2 = "Delta*IP[2]", etaLower = "eta[Lower]")
+met <- c(Accuracy = "accuracy", Bias = "bias", TP = "hits", TN = "cr", FP = "fa", FN = "miss")
+
+# Correlations between parameters and model-free indices
+cc <- expand.grid(Parameter = names(par_lab), Metric = names(met), stringsAsFactors = FALSE)
+cc$r <- mapply(function(p, k) cor(fv[[p]], fv[[met[[k]]]]), cc$Parameter, cc$Metric)
+
+cc %>%
+  pivot_wider(names_from = Parameter, values_from = r) %>%
+  mutate(across(where(is.numeric), ~ round(., 2)))
+
+cc$Parameter <- factor(cc$Parameter, levels = names(par_lab))
+cc$Metric <- factor(cc$Metric, levels = rev(names(met)))
+
+figB1_top <- ggplot(cc, aes(Parameter, Metric, fill = r)) +
+  geom_tile() +
+  geom_text(aes(label = sprintf("%.2f", r)), size = 4) +
+  scale_fill_gradient2(low = "#7AB8FF", mid = "white", high = "#FF7E7A",
+                       midpoint = 0, limits = c(-1, 1), name = "Correlation") +
+  scale_x_discrete(labels = parse(text = par_lab)) +
+  labs(x = "Parameter", y = NULL) +
+  theme_minimal(base_size = 12) +
+  theme(axis.text = element_text(size = 12, colour = "black"),
+        panel.grid = element_blank())
+
+# Pairwise correlations between parameters
+cor_white <- function(data, mapping, ...) {
+  ggally_cor(data, mapping, size = 3.5, stars = FALSE, ...) +
+    theme(panel.background = element_rect(fill = "white", colour = NA),
+          panel.grid = element_blank())
+}
+
+figB1_bottom <- ggpairs(fv[, names(par_lab)],
+                       columnLabels = unname(par_lab),
+                       labeller = "label_parsed",
+                       progress = FALSE,
+                       upper = list(continuous = cor_white)) +
+  theme(strip.text = element_text(size = 12))
+
+figB1_top
+figB1_bottom
+
+ggsave(file.path(FIG, "FigureB1_top.png"), figB1_top, width = 7, height = 4, dpi = 300, bg = "white")
+ggsave(file.path(FIG, "FigureB1_bottom.png"), figB1_bottom, width = 8, height = 6.5, dpi = 300, bg = "white")
+```
+
+## Conventional task measures, heart rate and confidence ratings
+
+```{r dprime-hr}
+dp <- p11 %>%
+  inner_join(df_AD[, c("Participant", "Age", "Sex", "dd", "ddabs")], by = "Participant") %>%
+  mutate(Sex = ifelse(Sex == 0, -1, 1))
+
+m_dprime <- report(lm(dd ~ IP1 + Age + Sex, dp), "Change in d' ~ IP1")
+m_dprime_abs <- report(lm(ddabs ~ IP1 + Age + Sex, dp), "Change in absolute d' ~ IP1")
+
+hh <- p11 %>%
+  inner_join(hr, by = "Participant") %>%
+  inner_join(df_AD[, c("Participant", "Age", "Sex")], by = "Participant") %>%
+  mutate(Sex = ifelse(Sex == 0, -1, 1))
+
+m_hr <- report(lm(IP1 ~ HR + HRSD + pS + Age + Sex, hh), "IP1 ~ mean heart rate")
+
+check_model_assumptions(m_dprime, "Change in d' ~ IP1")
+check_model_assumptions(m_dprime_abs, "Change in absolute d' ~ IP1")
+check_model_assumptions(m_hr, "IP1 ~ mean heart rate")
+```
+
+Confidence ratings against the posterior probability of the response made (pResp), with random intercepts and slopes by participant.
+
+```{r Confidence ratings posterior probability}
+cdf <- trials %>%
+  inner_join(load_confidence()[, c("Participant", "trial", "confidence")], by = c("Participant", "trial")) %>%
+  inner_join(df_AD[, c("Participant", "Age", "Sex")], by = "Participant") %>%
+  mutate(Sex = ifelse(Sex == 0, -1, 1)) %>%
+  filter(!is.na(confidence), !is.na(pResp), !is.na(heartRate), !is.na(heartRateSD)) %>%
+  mutate(Age = cen(Age),
+         Trial = cen(trial),
+         heartRate = cen(heartRate),
+         heartRateSD = cen(heartRateSD))
+
+conf1 <- lmer(confidence ~ pResp + Trial + heartRate + heartRateSD + Age + Sex + (1 + pResp | Participant),
+              data = cdf)
+
+k <- kr(conf1)
+mf <- model.frame(conf1)
+
+# Standardised coefficients
+k$beta <- sapply(rownames(k), function(t) {
+  if (t %in% names(mf) && is.numeric(mf[[t]])) k[t, "B"] * sd(mf[[t]]) / sd(mf$confidence) else NA
+})
+
+round(k, 4)
+
+c(trials = nobs(conf1), participants = n_distinct(cdf$Participant))
+
+check_model_assumptions(conf1, "LME: confidence ratings")
+```
+
+## Figure 4
+
+```{r figure-4, fig.width = 6, fig.height = 4}
+# Fixed-effects predictions, averaged within 0.01 bins of pResp for each participant
+pts <- cdf %>%
+  mutate(fit_fixed = predict(conf1, re.form = NA),
+         bin = round(pResp / 0.01) * 0.01) %>%
+  group_by(Participant, bin) %>%
+  summarise(fitted = mean(fit_fixed), .groups = "drop")
+
+eff <- as.data.frame(Effect("pResp", conf1, xlevels = list(pResp = seq(0, 1, by = 0.01))))
+
+fig4 <- ggplot() +
+  geom_point(data = pts, aes(bin, fitted), shape = 21, size = 1, alpha = 0.75, colour = "grey") +
+  geom_ribbon(data = eff, aes(x = pResp, ymin = lower, ymax = upper), alpha = 0.1) +
+  geom_line(data = eff, aes(pResp, fit), colour = "black", linewidth = 1.2) +
+  scale_x_continuous(limits = c(0, 1), breaks = seq(0, 1, by = 0.25)) +
+  theme_classic() +
+  labs(x = "Posterior probability of the response made", y = "Confidence rating")
+
+fig4
+ggsave(file.path(FIG, "Figure4_confidence.png"), fig4, width = 6, height = 4, dpi = 300)
+```
+
+# Explaining anxiety treatment response
+
+Change scores are one-week follow-up minus baseline. Covariates: age, sex, baseline score, mean heart rate and heart rate SD during training. Continuous predictors are mean-centred.
+
+```{r Trait anxiety and computational phenotypes}
+cov <- "Age + Sex + BL_STAI_T + HR + HRSD"
+
+# Computational phenotypes only
+mT <- report(lm(as.formula(paste("dT ~", cov, "+ IP1 + pS")), m), "Trait: IP1 + pS")
+partial_f2(mT, "IP1")
+
+# Moderation by change in DIF
+mi <- m %>% filter(!is.na(dT), !is.na(dDIF))
+fI <- as.formula(paste("dT ~", cov, "+ IP1 + pS + dDIFc + IP1:dDIFc"))
+m1 <- report(lm(fI, mi), "Trait: IP1 x change in DIF")
+
+nested(lm(as.formula(paste("dT ~", cov, "+ IP1 + pS")), mi), m1)
+partial_f2(m1, "IP1:dDIFc")
+
+# Adding baseline autistic traits
+qa <- mi %>% filter(!is.na(BL_AQ))
+m1_AQ <- lm(update(fI, . ~ . + AQc + IP1:AQc), qa)
+nested(lm(fI, qa), m1_AQ)
+
+check_model_assumptions(mT, "Trait: IP1 + pS")
+check_model_assumptions(m1, "Trait: IP1 x change in DIF")
+check_model_assumptions(m1_AQ, "Trait: + baseline AQ")
+```
+
+## Simple slopes of IP1 and pairwise comparisons (Figure 5)
+
+Slopes of IP1 at -1 SD, mean and +1 SD of change in DIF. FDR correction across the three slopes, and across the three pairwise comparisons.
+
+```{r Simple slopes of IP1 and pairwise comparisons}
+dif_df <- p11 %>%
+  dplyr::select(Participant, IP1, pS) %>%
+  inner_join(hr, by = "Participant") %>%
+  inner_join(df_AD[, c("Participant", "Age", "Sex", "BL_STAI_T", "dT", "dDIF")], by = "Participant") %>%
+  mutate(Sex = ifelse(Sex == 0, -1, 1),
+         across(c(Age, BL_STAI_T, pS, HR, HRSD), cen))
+
+mean_dDIF <- mean(dif_df$dDIF, na.rm = TRUE)
+sd_dDIF <- sd(dif_df$dDIF, na.rm = TRUE)
+
+dif_df <- dif_df %>%
+  mutate(dDIFc = dDIF - mean_dDIF) %>%
+  filter(!is.na(dT), !is.na(dDIF))
+
+# IP1 left uncentred so the x-axis is on the 0-1 scale (fit is unchanged)
+fit_dif <- lm(dT ~ Age + Sex + BL_STAI_T + HR + HRSD + IP1 + pS + dDIFc + IP1:dDIFc, data = dif_df)
+
+# Simple slopes
+lev <- c(-1, 0, 1) * sd_dDIF
+c(mean_change_DIF = mean_dDIF, sd = sd_dDIF, mean_dDIF + lev)
+
+ip1_slopes <- emtrends(fit_dif, ~ dDIFc, var = "IP1", at = list(dDIFc = lev))
+summary(ip1_slopes, infer = TRUE, adjust = "fdr")
+
+# Pairwise comparisons of the three slopes
+pw <- as.data.frame(pairs(ip1_slopes, adjust = "fdr"))
+pw
+```
+
+## Figure 5
+
+```{r figure-5, fig.width = 8, fig.height = 4}
+stars <- function(p) ifelse(p < .001, "***", ifelse(p < .01, "**", ifelse(p < .05, "*", "n.s.")))
+labs_dif <- sprintf("%+.2f (%s)", mean_dDIF + lev, c("-1 SD", "mean", "+1 SD"))
+
+# Predicted change in trait anxiety across the observed range of IP1
+grid <- seq(min(dif_df$IP1), max(dif_df$IP1), length.out = 100)
+pd <- as.data.frame(emmeans(fit_dif, ~ IP1 | dDIFc, at = list(IP1 = grid, dDIFc = lev), cov.reduce = mean))
+pd$DIF <- factor(match(round(pd$dDIFc, 6), round(lev, 6)), levels = 1:3, labels = labs_dif)
+
+# Brackets for the pairwise comparisons, drawn at the right-hand end of the lines
+yend <- pd %>%
+  filter(IP1 == max(IP1)) %>%
+  arrange(match(round(dDIFc, 6), round(lev, 6))) %>%
+  pull(emmean)
+xr <- max(grid)
+dx <- diff(range(grid))
+
+br <- data.frame(y1 = c(yend[1], yend[2], yend[1]),
+                 y2 = c(yend[2], yend[3], yend[3]),
+                 x = xr + dx * c(0.03, 0.03, 0.09),
+                 lab = stars(pw$p.value[c(1, 3, 2)]))
+
+seg <- bind_rows(lapply(seq_len(nrow(br)), function(i) {
+  with(br[i, ], data.frame(x = c(x - dx * 0.012, x, x),
+                           xend = c(x, x, x - dx * 0.012),
+                           y = c(y1, y1, y2),
+                           yend = c(y1, y2, y2)))
+}))
+
+cb_pal <- c("#CC79A7", "#999999", "#0072B2")
+
+fig5 <- ggplot(pd, aes(IP1, emmean, colour = DIF, fill = DIF)) +
+  geom_ribbon(aes(ymin = lower.CL, ymax = upper.CL), alpha = 0.2, colour = NA) +
+  geom_line(linewidth = 1.2) +
+  geom_segment(data = seg, aes(x = x, xend = xend, y = y, yend = yend),
+               inherit.aes = FALSE, linewidth = 0.4) +
+  geom_text(data = br, aes(x = x + dx * 0.025, y = (y1 + y2) / 2, label = lab),
+            inherit.aes = FALSE, angle = 90, size = 3.5) +
+  scale_colour_manual(values = cb_pal) +
+  scale_fill_manual(values = cb_pal) +
+  labs(x = bquote("Afferent signal precision (" ~ IP[1] ~ ")"),
+       y = "Change in Trait Anxiety",
+       colour = "Change in TAS-20 DIF",
+       fill = "Change in TAS-20 DIF") +
+  theme_classic() +
+  theme(axis.text = element_text(size = 12),
+        axis.title = element_text(size = 12),
+        legend.title = element_text(size = 10),
+        legend.text = element_text(size = 10)) +
+  scale_y_continuous(breaks = seq(-30, 30, by = 5)) +
+  scale_x_continuous(breaks = seq(0.4, 1.1, by = 0.1))
+
+fig5
+
+ggsave(file.path(FIG, "Figure5_IP1_DIF.png"), fig5, width = 8, height = 4, dpi = 300)
+```
+
+## State anxiety
+
+```{r State anxiety}
+mS <- report(lm(dS ~ Age + Sex + BL_STAI_S + HR + HRSD + IP1 + pS, m), "State: IP1 + pS")
+
+si <- m %>% filter(!is.na(dS), !is.na(dDIF))
+mS_DIF <- lm(dS ~ Age + Sex + BL_STAI_S + HR + HRSD + IP1 + pS + dDIFc + IP1:dDIFc, si)
+nested(lm(dS ~ Age + Sex + BL_STAI_S + HR + HRSD + IP1 + pS, si), mS_DIF)
+
+check_model_assumptions(mS, "State: IP1 + pS")
+check_model_assumptions(mS_DIF, "State: IP1 x change in DIF")
+```
+
+## Conventional interoceptive task measures
+
+Intervention group only; change in d' (sensitivity) and criterion from the heartbeat discrimination task and change in heartbeat tracking accuracy.
+
+```{r Conventional interoceptive task measures}
+cvd <- df_AD %>%
+  filter(Group == 1) %>%
+  left_join(hr, by = "Participant") %>%
+  mutate(Sex = ifelse(Sex == 0, -1, 1))
+
+# Mean-centre covariates and change scores
+for (v in c("Age", "HR", "HRSD", "BL_STAI_T", "BL_STAI_S")) {
+  cvd[[v]] <- cen(cvd[[v]])
+}
+for (v in c("dDIF", "dd", "ddabs", "dC", "dHCT")) {
+  cvd[[paste0(v, "c")]] <- cen(cvd[[v]])
+}
+
+cvd$blDIF <- cen(cvd$BL_TAS_DIF)
+cvd$AQc <- cen(cvd$BL_AQ)
+cvd$dprime <- cvd$ddc
+
+# Trait anxiety: main effects
+a <- cvd %>% filter(!is.na(dT), !is.na(dprime), !is.na(dCc), !is.na(dHCTc), !is.na(HR))
+fT <- dT ~ Age + Sex + BL_STAI_T + dprime + dCc + dHCTc + HR + HRSD
+c0 <- report(lm(fT, a), "Conventional, trait: main effects")
+
+# Trait anxiety: moderation by change in DIF
+b <- a %>% filter(!is.na(dDIF))
+c1 <- report(lm(update(fT, . ~ . + dDIFc + dprime:dDIFc), b), "Conventional, trait: d' x change in DIF")
+nested(lm(fT, b), c1)
+simple_slopes(update(fT, . ~ . + dDIFc + dprime:dDIFc), b, "dprime", "dDIFc", sd(cvd$dDIF, na.rm = TRUE))
+
+# State anxiety: main effects
+s <- cvd %>% filter(!is.na(dS), !is.na(dprime), !is.na(dCc), !is.na(dHCTc), !is.na(HR))
+fS <- dS ~ Age + Sex + BL_STAI_S + dprime + dCc + dHCTc + HR + HRSD
+s0 <- report(lm(fS, s), "Conventional, state: main effects")
+c(f2_dprime = partial_f2(s0, "dprime"), f2_criterion = partial_f2(s0, "dCc"))
+
+# State anxiety: adding baseline DIF
+sb <- s %>% filter(!is.na(blDIF))
+s1 <- report(lm(update(fS, . ~ . + blDIF), sb), "Conventional, state: + baseline DIF")
+nested(lm(fS, sb), s1)
+partial_f2(s1, "blDIF")
+
+# Adding baseline autistic traits
+sq <- sb %>% filter(!is.na(AQc))
+s1_AQ <- lm(update(fS, . ~ . + blDIF + AQc), sq)
+nested(lm(update(fS, . ~ . + blDIF), sq), s1_AQ)
+
+check_model_assumptions(c0, "Conventional, trait: main effects")
+check_model_assumptions(c1, "Conventional, trait: d' x change in DIF")
+check_model_assumptions(s0, "Conventional, state: main effects")
+check_model_assumptions(s1, "Conventional, state: + baseline DIF")
+check_model_assumptions(s1_AQ, "Conventional, state: + baseline DIF and AQ")
+```
+
+## Inverse-preference responding
+
+```{r Inverse preference}
+df_AD %>%
+  mutate(G = ifelse(Group == 1, "Intervention", "Control")) %>%
+  group_by(G) %>%
+  summarise(inverse_BL = sum(BL_d_prime < -.75, na.rm = TRUE),
+            n_BL = sum(!is.na(BL_d_prime)))
+
+# IP1 x change in DIF without the inverse responders at baseline
+inv <- m$Participant[!is.na(m$BL_d_prime) & m$BL_d_prime < -0.75]
+mn <- prep(p11 %>% filter(!Participant %in% inv), hr, df_AD) %>%
+  filter(!is.na(dT), !is.na(dDIF))
+m1_inv <- lm(fI, mn)
+round(summary(m1_inv)$coefficients["IP1:dDIFc", ], 4)
+
+# Inverse responders in the modelling sample (54) and in the interaction model (42)
+c(modelling_sample = length(inv), interaction_model = sum(mi$Participant %in% inv), n_without_inverse = nrow(mn))
+
+# Conventional models with absolute d'
+cvd$dprime <- cvd$ddabsc
+
+b2 <- cvd %>% filter(!is.na(dT), !is.na(dprime), !is.na(dCc), !is.na(dHCTc), !is.na(HR), !is.na(dDIF))
+c1_abs <- lm(update(fT, . ~ . + dDIFc + dprime:dDIFc), b2)
+round(summary(c1_abs)$coefficients["dprime:dDIFc", ], 4)
+
+s2 <- cvd %>% filter(!is.na(dS), !is.na(dprime), !is.na(dCc), !is.na(dHCTc), !is.na(HR))
+s0_abs <- lm(fS, s2)
+round(summary(s0_abs)$coefficients[c("dprime", "dCc"), ], 4)
+
+check_model_assumptions(m1_inv, "Trait: IP1 x change in DIF, without inverse responders")
+check_model_assumptions(c1_abs, "Conventional, trait: absolute d' x change in DIF")
+check_model_assumptions(s0_abs, "Conventional, state: absolute d'")
+```
+
+```{r session}
+sessionInfo()
+```
