@@ -1,6 +1,6 @@
 # Interoceptive training for anxiety in autistic adults: one-year follow-up and computational analysis
 
-Code and data for Suksasilp et al. (in preparation). The computational model is an active-inference model of the heartbeat discrimination task (HDT), fitted to trial-by-trial responses from the six training sessions of the interoceptive training group (n = 54). The statistical analyses are in two R Markdown notebooks.
+Code and data for Suksasilp et al. (in preparation). The computational model is a Bayesian inference model of the heartbeat discrimination task (HDT), fitted to trial-by-trial responses from the six training sessions of the interoceptive training group (n = 54). The statistical analyses are in two R Markdown notebooks.
 
 ## Contents
 
@@ -9,7 +9,7 @@ analysis_main.Rmd            analyses and figures in the order of the Results se
 analysis_supplementary.Rmd   Supplementary Results (Appendix B), in the order of its sections
 R/functions.R                data loading and helpers shared by the notebooks
 code/                        MATLAB: model, fitting, model comparison, predictive checks, identifiability, recovery
-fast/                        MATLAB: batched solver used to produce the reported results (see below)
+fast/                        MATLAB: fast batched solver used to produce the reported results (see below)
 tests/                       MATLAB: SPM solver vs batched solver, and regression against the reported fits
 data/training/               trial-by-trial HDT training data, one file per participant
 data/AD_training_trial_by_trial.xlsx   trial-by-trial confidence ratings
